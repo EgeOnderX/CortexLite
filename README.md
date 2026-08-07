@@ -22,7 +22,7 @@ Once the CortexLite terminal is running, you can control the engine using the fo
 *   `/eat` - Fetches and trains the model on one random Simple Wikipedia article.
 *   `/eat <number>` - Fetches and trains on a specified number of random articles (e.g., `/eat 5`).
 *   `/eat <topic>` - Searches Simple Wikipedia for a specific topic and trains the model on the top result (e.g., `/eat physics`).
-*   `/eat <topic> <number>` - Searches for a topic and trains on the top `N` results (e.g., `/eat biology 3`).
+*   `/eat <topic> <number>` - Searches for a topic and trains on the top `N` results (e.g., `/eat biology 3`) (Note: If you enter a year like /eat 1918, it will interpret it as 1918 random articles. Therefore, type /eat 1918 1 instead).
 *   `/train` - Switches the terminal into manual interactive training mode. Any text you paste will be used to train the neural network weights.
 *   `/stoptrain` - Exits training mode and returns to standard chat/generation mode.
 *   `/stats` - Displays current neural network statistics, including total vocabulary size and active parameter count.
@@ -39,6 +39,8 @@ By default, the state is saved to a file named `CortexLite.brain` in the root di
 
 ### Network Resilience (HTTP 429 Handling)
 When utilizing the `/eat` command to scrape data from the Simple Wikipedia API, CortexLite implements polite scraping protocols. If the server responds with an HTTP 429 (Too Many Requests) error, the `WikipediaFetcher` class intercepts the exception. It then initiates an incremental backoff algorithm, calculating a specific wait time (`attempt_number * 4` seconds), pauses execution, and automatically retries the request. This ensures the training process does not crash due to API rate limits.
+
+(Note: Using /eat with a very large number or 10+ articles at once might get your IP banned by the Wikipedia API for 13-15 seconds. Don't worry, it's not an issue.)
 
 ## License
 
