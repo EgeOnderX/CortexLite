@@ -6,7 +6,7 @@ CortexLite is a lightweight, fully offline neural network-based text generation 
 
 This project can be considered the more advanced successor to [DumbGpt](https://github.com/EgeOnderX/DumbGpt). 
 
-While DumbGpt was an experimental approach based on multi-dimensional N-gram architecture and dynamic context fallback trees, CortexLite represents a serious effort to build a truly usable, neural-based artificial intelligence. Instead of mapping exact statistical sequences, CortexLite uses continuous word embeddings, a hidden layer, and a custom implementation of the Adam optimizer to understand and generate text.
+While DumbGpt was an experimental approach based on multi-dimensional N-gram architecture and dynamic context fallback trees, CortexLite represents a serious effort to build a functional, neural-based artificial intelligence. Instead of mapping exact statistical sequences, CortexLite uses continuous word embeddings, a hidden layer, and a custom implementation of the Adam optimizer to understand and generate text.
 
 ## Core Features
 
