@@ -1,3 +1,5 @@
+# V1.1 #
+
 import json
 import os
 import pickle
@@ -8,6 +10,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import numpy as np
+import concurrent.futures
+
+
+os.environ["OMP_NUM_THREADS"] = "8"
+os.environ["MKL_NUM_THREADS"] = "8"
+os.environ["OPENBLAS_NUM_THREADS"] = "8"
+os.environ["VECLIB_MAXIMUM_THREADS"] = "8"
+os.environ["NUMEXPR_NUM_THREADS"] = "8"
 
 BRAIN_FILE = "CortexLite.brain"
 
@@ -17,7 +27,7 @@ class WikipediaFetcher:
     USER_AGENT = "CortexLiteEngine/2.0 (Educational AI Project; Safe Crawler)"
 
     @staticmethod
-    def _make_request(params, retries=3):
+    def _make_request(params, retries=5):
         query_string = urllib.parse.urlencode(params)
         full_url = f"{WikipediaFetcher.API_URL}?{query_string}"
         req = urllib.request.Request(
@@ -44,7 +54,7 @@ class WikipediaFetcher:
         return None
 
     @staticmethod
-    def search_titles(query, limit=5):
+    def search_titles(query, limit=5): #düzeltmeyi unntma!
         params = {
             "action": "query",
             "format": "json",
@@ -99,12 +109,106 @@ class WikipediaFetcher:
         return art_title, clean_text
 
 
+class Ops:
+    """Thread-safe static functional operations for Transformer architecture"""
+    @staticmethod
+    def linear_fwd(x, W, b):
+        return np.dot(x, W) + b, x
+
+    @staticmethod
+    def linear_bwd(dout, cache, W):
+        x = cache
+        x_flat = x.reshape(-1, x.shape[-1])
+        dout_flat = dout.reshape(-1, dout.shape[-1])
+        dW = np.dot(x_flat.T, dout_flat)
+        db = np.sum(dout_flat, axis=0)
+        dx = np.dot(dout, W.T)
+        return dx, dW, db
+
+    @staticmethod
+    def layernorm_fwd(x, gamma, beta):
+        mean = np.mean(x, axis=-1, keepdims=True)
+        var = np.var(x, axis=-1, keepdims=True)
+        std = np.sqrt(var + 1e-5)
+        x_hat = (x - mean) / std
+        out = gamma * x_hat + beta
+        return out, (x, mean, var, std, x_hat)
+
+    @staticmethod
+    def layernorm_bwd(dout, cache, gamma):
+        x, mean, var, std, x_hat = cache
+        N = x.shape[-1]
+        dgamma = np.sum(dout * x_hat, axis=(0, 1))
+        dbeta = np.sum(dout, axis=(0, 1))
+        dx_hat = dout * gamma
+        dvar = np.sum(dx_hat * (x - mean) * -0.5 * (var + 1e-5)**(-1.5), axis=-1, keepdims=True)
+        dmean = np.sum(dx_hat * -1.0 / std, axis=-1, keepdims=True) + dvar * np.mean(-2.0 * (x - mean), axis=-1, keepdims=True)
+        dx = dx_hat / std + dvar * 2.0 * (x - mean) / N + dmean / N
+        return dx, dgamma, dbeta
+
+    @staticmethod
+    def mha_fwd(x, Wq, Wk, Wv, Wo, heads):
+        B, T, C = x.shape
+        D = C // heads
+        Q = np.dot(x, Wq).reshape(B, T, heads, D).transpose(0, 2, 1, 3)
+        K = np.dot(x, Wk).reshape(B, T, heads, D).transpose(0, 2, 1, 3)
+        V = np.dot(x, Wv).reshape(B, T, heads, D).transpose(0, 2, 1, 3)
+        S = np.matmul(Q, K.transpose(0, 1, 3, 2)) / np.sqrt(D)
+        
+        mask = np.triu(np.ones((T, T)), k=1)
+        S = np.where(mask, -1e9, S)
+        
+        S_max = np.max(S, axis=-1, keepdims=True)
+        exp_S = np.exp(S - S_max)
+        P = exp_S / np.sum(exp_S, axis=-1, keepdims=True)
+        
+        O = np.matmul(P, V)
+        O_reshaped = O.transpose(0, 2, 1, 3).reshape(B, T, C)
+        out = np.dot(O_reshaped, Wo)
+        return out, (x, Q, K, V, P, S, O_reshaped, Wq, Wk, Wv, Wo, heads)
+
+    @staticmethod
+    def mha_bwd(dout, cache):
+        x, Q, K, V, P, S, O_reshaped, Wq, Wk, Wv, Wo, heads = cache
+        B, T, C = x.shape
+        D = C // heads
+        
+        dWo = np.dot(O_reshaped.reshape(-1, C).T, dout.reshape(-1, C))
+        dO_reshaped = np.dot(dout, Wo.T)
+        dO = dO_reshaped.reshape(B, T, heads, D).transpose(0, 2, 1, 3)
+
+        dV = np.matmul(P.transpose(0, 1, 3, 2), dO)
+        dP = np.matmul(dO, V.transpose(0, 1, 3, 2))
+        dP_sum = np.sum(dP * P, axis=-1, keepdims=True)
+        dS = P * (dP - dP_sum) / np.sqrt(D)
+        
+        mask = np.triu(np.ones((T, T)), k=1)
+        dS = np.where(mask, 0, dS)
+
+        dQ = np.matmul(dS, K)
+        dK = np.matmul(dS.transpose(0, 1, 3, 2), Q)
+
+        dQ_reshaped = dQ.transpose(0, 2, 1, 3).reshape(B, T, C)
+        dK_reshaped = dK.transpose(0, 2, 1, 3).reshape(B, T, C)
+        dV_reshaped = dV.transpose(0, 2, 1, 3).reshape(B, T, C)
+
+        x_flat = x.reshape(-1, C)
+        dWq = np.dot(x_flat.T, dQ_reshaped.reshape(-1, C))
+        dWk = np.dot(x_flat.T, dK_reshaped.reshape(-1, C))
+        dWv = np.dot(x_flat.T, dV_reshaped.reshape(-1, C))
+
+        dx = np.dot(dQ_reshaped, Wq.T) + np.dot(dK_reshaped, Wk.T) + np.dot(dV_reshaped, Wv.T)
+        return dx, dWq, dWk, dWv, dWo
+
+
 class CortexLite:
-    def __init__(self, embed_dim=128, hidden_dim=256, context_size=8, lr=0.0015):
+    def __init__(self, embed_dim=128, hidden_dim=256, context_size=32, lr=0.0015):
         self.embed_dim = embed_dim
         self.hidden_dim = hidden_dim
         self.context_size = context_size
         self.lr = lr
+        self.n_layers = 2
+        self.n_heads = 2
         
         self.word2idx = {"<UNK>": 0, "<PAD>": 1, "<NUM>": 2}
         self.idx2word = {0: "<UNK>", 1: "<PAD>", 2: "<NUM>"}
@@ -112,31 +216,69 @@ class CortexLite:
         vocab_size = len(self.word2idx)
         
         self.E = np.random.randn(vocab_size, self.embed_dim).astype(np.float32) * 0.1 
-        self.W1 = np.random.randn(self.context_size * self.embed_dim, self.hidden_dim).astype(np.float32) * 0.1
-        self.b1 = np.zeros((1, self.hidden_dim), dtype=np.float32)
-        self.W2 = np.random.randn(self.hidden_dim, vocab_size).astype(np.float32) * 0.1
-        self.b2 = np.zeros((1, vocab_size), dtype=np.float32)
-
+        self.W_out = np.random.randn(self.embed_dim, vocab_size).astype(np.float32) * 0.1
+        self.b_out = np.zeros(vocab_size, dtype=np.float32)
+        
         self.mE, self.vE = np.zeros_like(self.E), np.zeros_like(self.E)
-        self.mW1, self.vW1 = np.zeros_like(self.W1), np.zeros_like(self.W1)
-        self.mb1, self.vb1 = np.zeros_like(self.b1), np.zeros_like(self.b1)
-        self.mW2, self.vW2 = np.zeros_like(self.W2), np.zeros_like(self.W2)
-        self.mb2, self.vb2 = np.zeros_like(self.b2), np.zeros_like(self.b2)
+        self.mW_out, self.vW_out = np.zeros_like(self.W_out), np.zeros_like(self.W_out)
+        self.mb_out, self.vb_out = np.zeros_like(self.b_out), np.zeros_like(self.b_out)
+
+        self.params = {}
+        self.m = {}
+        self.v = {}
+        self.params['PE'] = np.random.randn(self.context_size, self.embed_dim).astype(np.float32) * 0.1
+        
+        for l in range(self.n_layers):
+            self.params[f'L{l}_Wq'] = np.random.randn(self.embed_dim, self.embed_dim).astype(np.float32) * 0.1
+            self.params[f'L{l}_Wk'] = np.random.randn(self.embed_dim, self.embed_dim).astype(np.float32) * 0.1
+            self.params[f'L{l}_Wv'] = np.random.randn(self.embed_dim, self.embed_dim).astype(np.float32) * 0.1
+            self.params[f'L{l}_Wo'] = np.random.randn(self.embed_dim, self.embed_dim).astype(np.float32) * 0.1
+            self.params[f'L{l}_g1'] = np.ones(self.embed_dim, dtype=np.float32)
+            self.params[f'L{l}_b1'] = np.zeros(self.embed_dim, dtype=np.float32)
+            
+            self.params[f'L{l}_Wf1'] = np.random.randn(self.embed_dim, self.hidden_dim).astype(np.float32) * 0.1
+            self.params[f'L{l}_bf1'] = np.zeros(self.hidden_dim, dtype=np.float32)
+            self.params[f'L{l}_Wf2'] = np.random.randn(self.hidden_dim, self.embed_dim).astype(np.float32) * 0.1
+            self.params[f'L{l}_bf2'] = np.zeros(self.embed_dim, dtype=np.float32)
+            self.params[f'L{l}_g2'] = np.ones(self.embed_dim, dtype=np.float32)
+            self.params[f'L{l}_b2'] = np.zeros(self.embed_dim, dtype=np.float32)
+
+        for k in self.params:
+            self.m[k] = np.zeros_like(self.params[k])
+            self.v[k] = np.zeros_like(self.params[k])
+
         self.t = 0
 
     def get_vocab_size(self):
         return len(self.word2idx)
 
     def get_param_count(self):
-        return int(self.E.size + self.W1.size + self.b1.size + self.W2.size + self.b2.size)
+        count = self.E.size + self.W_out.size + self.b_out.size
+        for k in self.params:
+            count += self.params[k].size
+        return int(count)
 
     def _clean_and_tokenize(self, text):
         text = text.lower()
+        
+        # Linkleri ve kaynakça numaralarını temizle
         text = re.sub(r'http\S+|www\.\S+|doi:\S+|wayback\S+|archived\S+|isbn\S+', '', text)
         text = re.sub(r'\[\d+\]', '', text)
         text = re.sub(r'\b\d+\b', '<NUM>', text)
-        tokens = re.findall(r"[\w']+|[.,!?;:]", text)
-        return [t for t in tokens if len(t) > 1 or t in ".,!?;:" or t == "<NUM>"]
+        
+        # Sadece Latin karakterler, Türkçe karakterler ve temel noktalama işaretlerini tut (Arapça vs. yabancı harfleri temizler)
+        text = re.sub(r'[^a-z0-9çğıöşü\s.,!?;:]', '', text)
+        
+        # Tek harfli kelimeleri (a, i, o, e vb.) kapsayacak ve noktalamaları tekilleştirecek tokenize deseni
+        tokens = re.findall(r"<NUM>|[a-zçğıöşü]+|[.,!?;:]", text)
+        
+        junk_words = {
+            "wayback", "archived", "isbn", "doi", "pmid", "pmc", 
+            "num", "edit", "wikipedia", "category", "retrieved", 
+            "http", "https", "www", "machine"
+        }
+        
+        return [t for t in tokens if t not in junk_words]
 
     def _expand_vocab_batch(self, new_words):
         unique_new = [w for w in set(new_words) if w not in self.word2idx]
@@ -150,14 +292,14 @@ class CortexLite:
         self.mE = np.vstack([self.mE, np.zeros((num_new, self.embed_dim), dtype=np.float32)])
         self.vE = np.vstack([self.vE, np.zeros((num_new, self.embed_dim), dtype=np.float32)])
         
-        new_W2_cols = np.random.randn(self.hidden_dim, num_new).astype(np.float32) * 0.1
-        self.W2 = np.hstack([self.W2, new_W2_cols])
-        self.mW2 = np.hstack([self.mW2, np.zeros((self.hidden_dim, num_new), dtype=np.float32)])
-        self.vW2 = np.hstack([self.vW2, np.zeros((self.hidden_dim, num_new), dtype=np.float32)])
+        new_W_out_cols = np.random.randn(self.embed_dim, num_new).astype(np.float32) * 0.1
+        self.W_out = np.hstack([self.W_out, new_W_out_cols])
+        self.mW_out = np.hstack([self.mW_out, np.zeros((self.embed_dim, num_new), dtype=np.float32)])
+        self.vW_out = np.hstack([self.vW_out, np.zeros((self.embed_dim, num_new), dtype=np.float32)])
         
-        self.b2 = np.hstack([self.b2, np.zeros((1, num_new), dtype=np.float32)])
-        self.mb2 = np.hstack([self.mb2, np.zeros((1, num_new), dtype=np.float32)])
-        self.vb2 = np.hstack([self.vb2, np.zeros((1, num_new), dtype=np.float32)])
+        self.b_out = np.hstack([self.b_out, np.zeros(num_new, dtype=np.float32)])
+        self.mb_out = np.hstack([self.mb_out, np.zeros(num_new, dtype=np.float32)])
+        self.vb_out = np.hstack([self.vb_out, np.zeros(num_new, dtype=np.float32)])
         
         start_idx = len(self.word2idx)
         for i, w in enumerate(unique_new):
@@ -172,41 +314,96 @@ class CortexLite:
         param -= self.lr * m_hat / (np.sqrt(v_hat) + eps)
         return param, m, v
 
-    def train_batch(self, contexts_batch, targets_batch):
-        B = contexts_batch.shape[0]
-        self.t += 1
+    def forward_pass(self, X_idx):
+        embeds = self.E[X_idx]
+        x = embeds + self.params['PE']
         
-        embeds = self.E[contexts_batch] 
-        X = embeds.reshape(B, -1) 
+        caches = []
+        for l in range(self.n_layers):
+            cache_layer = {}
+            x_ln1, c_ln1 = Ops.layernorm_fwd(x, self.params[f'L{l}_g1'], self.params[f'L{l}_b1'])
+            a, c_mha = Ops.mha_fwd(x_ln1, self.params[f'L{l}_Wq'], self.params[f'L{l}_Wk'], 
+                                   self.params[f'L{l}_Wv'], self.params[f'L{l}_Wo'], self.n_heads)
+            out1 = x + a
+            cache_layer['ln1'] = c_ln1
+            cache_layer['mha'] = c_mha
+            
+            x_ln2, c_ln2 = Ops.layernorm_fwd(out1, self.params[f'L{l}_g2'], self.params[f'L{l}_b2'])
+            f1, c_f1 = Ops.linear_fwd(x_ln2, self.params[f'L{l}_Wf1'], self.params[f'L{l}_bf1'])
+            f1_relu = np.maximum(0, f1)
+            f2, c_f2 = Ops.linear_fwd(f1_relu, self.params[f'L{l}_Wf2'], self.params[f'L{l}_bf2'])
+            out2 = out1 + f2
+            
+            cache_layer['ln2'] = c_ln2
+            cache_layer['f1'] = c_f1
+            cache_layer['f1_relu'] = (f1 > 0)
+            cache_layer['f2'] = c_f2
+            
+            caches.append(cache_layer)
+            x = out2
+
+        x_last = x[:, -1, :] 
+        logits, c_out = Ops.linear_fwd(x_last, self.W_out, self.b_out)
         
-        H = np.tanh(np.dot(X, self.W1) + self.b1) 
-        logits = np.dot(H, self.W2) + self.b2 
+        return logits, x, caches, c_out
+
+    def compute_gradients(self, X_chunk, Y_chunk):
+        B = X_chunk.shape[0]
+        logits, x_final, caches, c_out = self.forward_pass(X_chunk)
         
         logits_shifted = logits - np.max(logits, axis=1, keepdims=True)
         exp_scores = np.exp(logits_shifted)
         probs = exp_scores / np.sum(exp_scores, axis=1, keepdims=True)
         
         dlogits = probs.copy()
-        dlogits[np.arange(B), targets_batch] -= 1.0
+        dlogits[np.arange(B), Y_chunk] -= 1.0
         dlogits /= B
         
-        dW2 = np.dot(H.T, dlogits)
-        db2 = np.sum(dlogits, axis=0, keepdims=True)
+        dx_last, dW_out, db_out = Ops.linear_bwd(dlogits, c_out, self.W_out)
         
-        dH = np.dot(dlogits, self.W2.T) * (1 - H**2)
-        dW1 = np.dot(X.T, dH)
-        db1 = np.sum(dH, axis=0, keepdims=True)
+        dx = np.zeros_like(x_final)
+        dx[:, -1, :] = dx_last
         
-        dX = np.dot(dH, self.W1.T)
-        d_embeds = dX.reshape(B, self.context_size, self.embed_dim)
+        grads = {'W_out': dW_out, 'b_out': db_out}
+        for l in reversed(range(self.n_layers)):
+            c = caches[l]
+            
+            df2, dWf2, dbf2 = Ops.linear_bwd(dx, c['f2'], self.params[f'L{l}_Wf2'])
+            df1_relu = df2 * c['f1_relu']
+            df1, dWf1, dbf1 = Ops.linear_bwd(df1_relu, c['f1'], self.params[f'L{l}_Wf1'])
+            dx_ln2, dg2, db2 = Ops.layernorm_bwd(df1, c['ln2'], self.params[f'L{l}_g2'])
+            dx1 = dx + dx_ln2
+            
+            da, dWq, dWk, dWv, dWo = Ops.mha_bwd(dx1, c['mha'])
+            dx_ln1, dg1, db1 = Ops.layernorm_bwd(da, c['ln1'], self.params[f'L{l}_g1'])
+            dx = dx1 + dx_ln1
+            
+            grads[f'L{l}_Wf2'] = dWf2; grads[f'L{l}_bf2'] = dbf2
+            grads[f'L{l}_Wf1'] = dWf1; grads[f'L{l}_bf1'] = dbf1
+            grads[f'L{l}_g2'] = dg2; grads[f'L{l}_b2'] = db2
+            grads[f'L{l}_Wq'] = dWq; grads[f'L{l}_Wk'] = dWk
+            grads[f'L{l}_Wv'] = dWv; grads[f'L{l}_Wo'] = dWo
+            grads[f'L{l}_g1'] = dg1; grads[f'L{l}_b1'] = db1
+            
+        grads['PE'] = np.sum(dx, axis=0)
         
-        self.W2, self.mW2, self.vW2 = self._adam_update(self.W2, self.mW2, self.vW2, dW2)
-        self.b2, self.mb2, self.vb2 = self._adam_update(self.b2, self.mb2, self.vb2, db2)
-        self.W1, self.mW1, self.vW1 = self._adam_update(self.W1, self.mW1, self.vW1, dW1)
-        self.b1, self.mb1, self.vb1 = self._adam_update(self.b1, self.mb1, self.vb1, db1)
+        d_embeds = dx
+        return grads, X_chunk, d_embeds
+
+    def train_batch(self, contexts_batch, targets_batch):
+        self.t += 1
+        
+        grads, X_chunk, d_embeds = self.compute_gradients(contexts_batch, targets_batch)
         
         dE_accum = np.zeros_like(self.E)
-        np.add.at(dE_accum, contexts_batch, d_embeds)
+        np.add.at(dE_accum, X_chunk, d_embeds)
+
+        self.W_out, self.mW_out, self.vW_out = self._adam_update(self.W_out, self.mW_out, self.vW_out, grads.pop('W_out'))
+        self.b_out, self.mb_out, self.vb_out = self._adam_update(self.b_out, self.mb_out, self.vb_out, grads.pop('b_out'))
+        
+        for k in grads:
+            self.params[k], self.m[k], self.v[k] = self._adam_update(self.params[k], self.m[k], self.v[k], grads[k])
+            
         self.E, self.mE, self.vE = self._adam_update(self.E, self.mE, self.vE, dE_accum)
 
     def learn_from_text(self, text):
@@ -231,17 +428,17 @@ class CortexLite:
         
         num_samples = len(X_data)
         
-        if num_samples > 100000:
+        if num_samples > 50000:
             epochs = 2
-            batch_size = 1024
-        elif num_samples > 30000:
-            epochs = 3
             batch_size = 512
-        else:
-            epochs = 5
+        elif num_samples > 10000:
+            epochs = 2
             batch_size = 256
+        else:
+            epochs = 2
+            batch_size = 128
 
-        print(f"    [*] Training on {num_samples:,} connections [CPU (NumPy) | {epochs} Epochs | Batch Size: {batch_size}]")
+        print(f"    [*] Training on {num_samples:,} connections [CPU (NumPy Native Matrix Ops) | {epochs} Epochs | Batch Size: {batch_size}]")
         
         for epoch in range(epochs):
             indices = np.arange(num_samples)
@@ -264,7 +461,7 @@ class CortexLite:
         print("\n    [+] Training complete.")
         return num_samples
 
-    def generate_response(self, input_text, max_len=30, top_k=8, temperature=0.4, repetition_penalty=1.2, min_tokens=3, focus_boost=1.5):
+    def generate_response(self, input_text, max_len=32, top_k=24, temperature=0.8, repetition_penalty=1.4, min_tokens=12, focus_boost=1.0):
         tokens = self._clean_and_tokenize(input_text)
         if not tokens or self.get_vocab_size() <= 3:
             return "I don't know enough words yet. Please train me using /train or /eat."
@@ -275,31 +472,36 @@ class CortexLite:
             
         response_tokens = []
         
+        ignore_words = {
+            '.', '!', '?', ',', ';', ':', '<NUM>', '<PAD>', '<UNK>',
+            'and', 'or', 'but', 'so', 'for', 'nor', 'yet', 'if', 'because',
+            'as', 'while', 'of', 'the', 'a', 'an', 'in', 'on', 'at', 'to',
+            'with', 'is', 'are', 'am', 'was', 'were', 'it', 'this', 'that'
+        }
+        
         for _ in range(max_len):
-            context_ids = np.array([self.word2idx.get(w, 0) for w in context], dtype=np.int32)
-            embeds = self.E[context_ids]
-            X = embeds.flatten().reshape(1, -1)
+            context_ids = np.array([self.word2idx.get(w, 0) for w in context], dtype=np.int32).reshape(1, -1)
             
-            H = np.tanh(np.dot(X, self.W1) + self.b1)
-            logits = np.dot(H, self.W2) + self.b2
+            logits, _, _, _ = self.forward_pass(context_ids)
+            logits = logits[0]
             
             if focus_boost > 1.0 and tokens:
                 for token in set(tokens):
-                    if token in self.word2idx and token not in ['.', '!', '?', ',', ';', ':', '<NUM>', '<PAD>', '<UNK>']:
+                    if token in self.word2idx and token not in ignore_words:
                         idx = self.word2idx[token]
-                        if logits[0, idx] > 0:
-                            logits[0, idx] *= focus_boost
+                        if logits[idx] > 0:
+                            logits[idx] *= focus_boost
                         else:
-                            logits[0, idx] /= focus_boost
+                            logits[idx] /= focus_boost
 
             if repetition_penalty != 1.0 and response_tokens:
                 for token in set(response_tokens):
-                    if token in self.word2idx:
+                    if token in self.word2idx and token not in ignore_words:
                         idx = self.word2idx[token]
-                        if logits[0, idx] < 0:
-                            logits[0, idx] *= repetition_penalty
+                        if logits[idx] < 0:
+                            logits[idx] *= repetition_penalty
                         else:
-                            logits[0, idx] /= repetition_penalty
+                            logits[idx] /= repetition_penalty
 
             temp = max(0.01, temperature)
             logits = logits / temp
@@ -350,6 +552,7 @@ def save_brain(cortex_obj, filepath=BRAIN_FILE):
     with open(filepath, "wb") as f:
         pickle.dump(cortex_obj, f)
 
+
 def load_brain(filepath=BRAIN_FILE):
     if os.path.exists(filepath):
         try:
@@ -390,6 +593,7 @@ def print_banner(brain):
     print("   /clear                          -> Reset neural model memory completely")
     print("   /exit                           -> Save brain state and exit program")
     print("=" * 72)
+
 
 def main():
     brain = load_brain()
@@ -439,10 +643,13 @@ def main():
                 print(f"\n--- CortexLite Neural Statistics ---")
                 print(f"Vocabulary Size : {brain.get_vocab_size():,} words")
                 print(f"Parameter Count : {brain.get_param_count():,} parameters")
+                print(f"Architecture    : Transformer (Causal)")
+                print(f"Layers          : {brain.n_layers}")
+                print(f"Attention Heads : {brain.n_heads}")
                 print(f"Embedding Dim   : {brain.embed_dim}")
                 print(f"Hidden Dim      : {brain.hidden_dim}")
                 print(f"Context Size    : {brain.context_size}")
-                print(f"Backend         : CPU Native (NumPy)")
+                print(f"Backend         : CPU Native (NumPy Optimization)")
                 continue
 
             elif cmd_lower.startswith('/eat'):
@@ -482,34 +689,41 @@ def main():
                     if not titles:
                         titles = [topic]
 
-                    for i, t in enumerate(titles, 1):
-                        art_title, text = WikipediaFetcher.fetch_article(t)
-                        if text:
-                            learned = brain.learn_from_text(text)
-                            if learned > 0:
-                                save_brain(brain)
-                                print(f"    [{i}/{len(titles)}] Eaten: '{art_title}' ({learned:,} connections).")
-                        else:
-                            print(f"    [{i}/{len(titles)}] Skipped / Not found: '{t}'")
-                        
-                        if i < len(titles):
-                            time.sleep(0.5)
+                    print(f"[*] Downloading {len(titles)} articles asynchronously...")
+                    fetched_articles = []
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=min(10, len(titles))) as executor:
+                        future_to_title = {executor.submit(WikipediaFetcher.fetch_article, t): t for t in titles}
+                        for future in concurrent.futures.as_completed(future_to_title):
+                            art_title, text = future.result()
+                            if text:
+                                fetched_articles.append((art_title, text))
 
+                    for i, (art_title, text) in enumerate(fetched_articles, 1):
+                        learned = brain.learn_from_text(text)
+                        if learned > 0:
+                            save_brain(brain)
+                            print(f"    [{i}/{len(fetched_articles)}] Eaten: '{art_title}' ({learned:,} connections).")
+                        else:
+                            print(f"    [{i}/{len(fetched_articles)}] Skipped / Not found: '{art_title}'")
+                        
                     print(f"\n[+] Topic eating finished! Updated Vocab Size: {brain.get_vocab_size():,} words.")
                 else:
-                    print(f"\n[*] Eating {count} random Simple Wikipedia article(s)...")
-                    for i in range(1, count + 1):
-                        title, text = WikipediaFetcher.fetch_article()
-                        if text:
-                            learned = brain.learn_from_text(text)
-                            if learned > 0:
-                                save_brain(brain)
-                                print(f"    [{i}/{count}] Eaten: '{title}' ({learned:,} connections).")
-                        else:
-                            print(f"    [{i}/{count}] Failed to retrieve article.")
+                    print(f"\n[*] Downloading {count} random Simple Wikipedia article(s) asynchronously...")
+                    fetched_articles = []
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=min(10, count)) as executor:
+                        futures = [executor.submit(WikipediaFetcher.fetch_article) for _ in range(count)]
+                        for future in concurrent.futures.as_completed(futures):
+                            title, text = future.result()
+                            if text:
+                                fetched_articles.append((title, text))
 
-                        if i < count:
-                            time.sleep(1.5)
+                    for i, (title, text) in enumerate(fetched_articles, 1):
+                        learned = brain.learn_from_text(text)
+                        if learned > 0:
+                            save_brain(brain)
+                            print(f"    [{i}/{len(fetched_articles)}] Eaten: '{title}' ({learned:,} connections).")
+                        else:
+                            print(f"    [{i}/{len(fetched_articles)}] Failed to retrieve article.")
 
                     print(f"\n[+] Finished eating! Updated Vocab Size: {brain.get_vocab_size():,} words.")
                 continue
