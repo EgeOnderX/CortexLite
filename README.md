@@ -1,111 +1,211 @@
-# CortexLite v1.1
+# CortexLite v1.2 (PyTorch Edition)
 
-CortexLite is a lightweight, fully offline, CPU-native Causal Transformer text generation engine implemented entirely from scratch in pure Python and NumPy. The project operates without high-level machine learning frameworks such as PyTorch, TensorFlow, or Keras. All neural network forward propagation, backward propagation, analytical gradients, matrix transformations, and optimizer state updates are manually calculated.
+**CortexLite** is a lightweight, scalable family of decoder-only Causal Transformer language models built from scratch in Python and PyTorch.
 
-Version 1.1 represents a significant architectural evolution: transitioning from a basic feed-forward network to a full Causal (Decoder-Only) Transformer featuring Multi-Head Self-Attention, Causal Masking, Layer Normalization, Learned Positional Embeddings, dynamic vocabulary scaling, and asynchronous multi-threaded data scraping.
-
----
-
-## Technical Architecture & Specifications
-
-CortexLite implements a Decoder-Only Transformer architecture optimized for CPU matrix operations. High-level parameters and hardware optimizations include:
-
-| Component / Parameter | Specification / Value |
-| :--- | :--- |
-| **Model Type** | Causal (Decoder-Only) Transformer |
-| **Framework Dependencies** | `numpy` (Standard Python 3 runtime) |
-| **Transformer Layers ($L$)** | 2 |
-| **Attention Heads ($H$)** | 2 |
-| **Embedding Dimension ($d_{model}$)** | 128 |
-| **Feed-Forward Hidden Dimension ($d_{ff}$)** | 256 |
-| **Context Window ($T$)** | 32 tokens |
-| **Learning Rate ($\eta$)** | 0.0015 |
-| **Optimizer** | Custom Adam Optimizer (with per-parameter $m$ and $v$ tracking) |
-| **Multi-Threading Acceleration** | Thread control environment variables (`OMP`, `MKL`, `OPENBLAS`, `NUMEXPR` set to 8 threads) |
-| **Data Ingestion Pipeline** | Concurrent asynchronous thread pool (`concurrent.futures.ThreadPoolExecutor`) |
-
-### Parameter Breakdown Formula
-The total parameter count of CortexLite consists of a fixed Transformer core and a dynamic token vocabulary:
-
-* **Fixed Core Parameters:** 
-  * Positional Embeddings ($PE$): $32 \times 128 = 4,096$
-  * Transformer Layers ($L = 2$):
-    * Multi-Head Attention ($W_q, W_k, W_v, W_o$): $4 \times (128 \times 128) = 65,536$ per layer
-    * LayerNorm 1 ($\gamma_1, \beta_1$): $2 \times 128 = 256$ per layer
-    * Feed-Forward Network ($W_{f1}, b_{f1}, W_{f2}, b_{f2}$): $(128 \times 256) + 256 + (256 \times 128) + 128 = 65,920$ per layer
-    * LayerNorm 2 ($\gamma_2, \beta_2$): $2 \times 128 = 256$ per layer
-    * *Layer Total:* $131,968 \times 2 = 263,936$
-  * **Total Fixed Core:** $268,032$ parameters.
-* **Dynamic Vocabulary Parameters:**
-  * For a vocabulary size $V$, token embeddings $E$, output projection $W_{out}$, and output bias $b_{out}$ require $257 \times V$ parameters ($128 + 128 + 1$).
-  * **Total Parameters:** $\text{Params}(V) = 268,032 + (257 \times V)$
+Version 1.2 marks the PyTorch scaling architecture (`cortex.py`)—expanding beyond the earlier CPU/NumPy v1.1 engine with GPU acceleration (`bfloat16` mixed precision), Byte-Level BPE tokenization, and scalable model tiers ranging from **4M to 128M parameters** (`Lite`, `Ultra`, and `Max`).
 
 ---
 
-## Core Operational Components
+## Model Family & Architecture Specifications
 
-### 1. Mathematical Operations (`Ops` Engine)
-All matrix operations are executed in static, thread-safe methods within the `Ops` class:
-* **Linear Projections:** Computes forward affine transformations $Y = XW + b$ and backward tensor contractions yielding $\frac{\partial L}{\partial X}$, $\frac{\partial L}{\partial W}$, and $\frac{\partial L}{\partial b}$.
-* **Layer Normalization:** Calculates mean and variance across channel dimensions per token:
-  $$\hat{x} = \frac{x - \mu}{\sqrt{\sigma^2 + \epsilon}}, \quad y = \gamma \odot \hat{x} + \beta$$
-  Computes exact analytical backward gradients for inputs, scale ($\gamma$), and shift ($eta$).
-* **Multi-Head Causal Attention:**
-  * Projects input $X$ into Query ($Q$), Key ($K$), and Value ($V$) matrices across $H=2$ heads.
-  * Applies Scaled Dot-Product Attention: $S = \frac{Q K^T}{\sqrt{d_k}}$.
-  * Enforces strict causality using an upper-triangular mask ($S_{i,j} = -1\text{e}9$ for $j > i$).
-  * Computes softmax probabilities $P = \text{softmax}(S)$ and weighted output matrix $O = P V$.
-  * Backpropagates through output projection, value matrix contraction, softmax derivative, scaled matrix multiplication, and linear projections.
+All variants share a decoder-only Transformer design implemented in `cortex.py`:
 
-### 2. Dynamic Vocabulary Expansion
-When new text is ingested, CortexLite tokenizes and identifies out-of-vocabulary (OOV) tokens. Rather than dropping unknown words, it dynamically resizes neural matrices:
-* Expands row dimension of Token Embedding matrix $E$ and Adam momentum vectors ($m_E, v_E$).
-* Expands column dimension of Output Projection matrix $W_{out}$ and bias $b_{out}$ alongside momentum matrices ($m_{W_{out}}, v_{W_{out}}, m_{b_{out}}, v_{b_{out}}$).
+- **Normalization:** `RMSNorm` (pre-normalization)
+- **Attention:** Multi-Head Causal Self-Attention via `F.scaled_dot_product_attention(..., is_causal=True)`
+- **Feed-Forward Network:** `SwiGLU` gated MLP (`F.silu(w1(x)) * w3(x)`) with hidden size rounded up to a multiple of 8 (`int(d * 8 / 3)`)
+- **Embeddings:** Tied input/output token embeddings (`F.linear(norm(x), emb.weight)`)
+- **Tokenizer:** Byte-Level BPE (`vocab_size=4096`, `min_frequency=2`) with special tokens `<unk>`, `<pad>`, `<bos>`, `<eos>` stored at `data_en/bpe_4096.json`
+- **Precision & Optimization:** `AdamW` (`betas=(0.9, 0.95)`, `weight_decay=0.05`), gradient clipping (`1.0`), and automatic `bfloat16` AMP on CUDA devices
 
-### 3. Generation Control Engine
-The response generation pipeline incorporates multiple decoding control mechanisms to prevent repetitive looping and maintain semantic focus:
-* **Top-K Sampling:** Restricts candidate token selection to the highest probability subset ($K=24$).
-* **Temperature Scaling:** Softens or sharpens logit probability distributions ($T=0.8$).
-* **Repetition Penalty:** Applies a multiplicative penalty ($1.4\times$) to recently generated tokens.
-* **Focus Boosting:** Boosts logits of non-stop words present in the user prompt ($1.0\times$ default).
-* **Minimum Length & Punctuation Constraints:** Suppresses structural stop tokens until reaching a minimal target token count ($12$ tokens).
+### Configured Model Versions
+
+| CLI Version | Tier | Naming Pattern | `dim` | `layers` | `heads` |
+| :--- | :--- | :--- | :---: | :---: | :---: |
+| `4m` | Lite | `CortexLite4M.CL4` | 256 | 5 | 8 |
+| `8m` | Lite | `CortexLite8M.CL8` | 320 | 7 | 8 |
+| `16m` | Lite | `CortexLite16M.CL16` | 384 | 9 | 6 |
+| `32m` | Ultra | `CortexUltra32M.CU32` | 512 | 11 | 8 |
+| `64m` | Ultra | `CortexUltra64M.CU64` | 640 | 13 | 10 |
+| `96m` | Max | `CortexMax96M.CM96` | 896 | 10 | 14 |
+| `128m` | Max | `CortexMax128M.CM128` | 768 | 18 | 12 |
 
 ---
 
-## Interactive Command Line Interface (CLI)
+## Pre-trained Checkpoints (Current Artifacts)
 
-CortexLite includes an interactive CLI shell supporting continuous learning, text scraping, state persistence, and real-time generation:
+Locally trained BPE checkpoints in the workspace:
 
-* `/eat` — Scrapes and trains on 1 random Simple Wikipedia article.
-* `/eat <number>` or `/eat random <number>` — Concurrently fetches and trains on $N$ random articles (e.g., `/eat 10`).
-* `/eat <topic>` — Searches Simple Wikipedia for the specified query and trains on the top article.
-* `/eat <topic> <number>` — Searches for a topic and concurrently ingests the top $N$ matching articles (e.g., `/eat physics 5`).
-* `/train` — Toggles interactive manual training mode. Any plain text pasted into the CLI is tokenized and backpropagated into weights.
-* `/stoptrain` — Disables manual training mode and resumes interactive inference.
-* `/stats` — Displays current network dimensions, active parameter count, and dynamic vocabulary size.
-* `/save` — Forces an immediate disk serialization of the model state (`CortexLite.brain`).
-* `/clear` — Wipes the network weights, resetting the model to initial random state.
-* `/exit` — Saves the active brain state to disk and safely terminates execution.
+- **Lite Tier:** `CortexLite4M_bpe.CL4`, `CortexLite8M_bpe.CL8`, `CortexLite16M_bpe.CL16`
+- **Ultra Tier:** `CortexUltra32M_bpe.CU32`, `CortexUltra64M_bpe.CU64`
+- **Max Tier (96M & 128M):** `CortexUltra96M_bpe.CU96`, `CortexUltra128M_bpe.CU128`
 
 ---
 
-## State Persistence & Network Rate Management
+## Real Sample Outputs (Unedited Evaluation Logs)
 
-* **Brain Persistence:** Serializes network weights, positional matrices, dynamic mappings, and Adam momentum tensors using Python's `pickle` library (`CortexLite.brain`). Upon initialization, `load_brain()` inspects structure compatibility; if legacy versions (e.g., pre-v1.1 brains) are detected, it gracefully initializes a fresh Transformer instance.
-* **API Rate Handling:** The `WikipediaFetcher` module intercepts HTTP 429 (Too Many Requests) errors when querying Simple Wikipedia. It executes an exponential backoff sequence ($\text{wait} = \text{attempt} \times 4\text{ s}$) with up to 5 retries.
+Actual interactive chat outputs captured directly from trained v1.2 checkpoints:
+
+### CortexLite 16M (`CortexLite16M_bpe.CL16` — 3000 steps, final loss `2.429`)
+
+```text
+> hello
+ Hello! How can I help you?
+
+> welcome
+ Hello! How can I help you today?
+
+> nothing
+ That's a great hobby. A good start with a fun and high in everyday life cycles are very loving.
+
+> code
+ That's a great choice. So forms when the sun and has been held in Australia, but can be helpful or on your progress.
+
+```
+
+### CortexUltra 32M (`CortexUltra32M_bpe.CU32` — 3500 steps, final loss `2.766`)
+
+```text
+> hello
+ Hello! How can I help you?
+
+> who made you
+ I was made by EgeOnderX.
+
+> rock music do you like it ?
+ I'd recommend a great hobby that originated sound is all great way to practice and a wide range of year. It's often used in your needs and creating a fewer coas or something.
+
+> ottoman
+ That sounds funging, or a great for summer can also keep it has a range.
+
+```
+
+### CortexUltra 64M (`CortexUltra64M_bpe.CU64` — 3500 steps, final loss `3.418`)
+
+```text
+> hello
+ Hello! How can I help you?
+
+> what is your name
+ My name is CortexLite.
+
+> who made you
+ I was made by EgeOnderX.50 that's a good idea to check for, but some the Cand has its rich in your dog find many great way.
+
+> hello mr president
+ Hello! How can I help you?
+
+> are you sure
+ Yes, while filma?
+
+```
+
+### CortexUltra 96M (`CortexUltra96M_bpe.CU96` — 5000 steps, final loss `3.253`)
+
+```text
+> hello
+ Hello! How can I help you?
+
+> how are you
+ Hello! How can I help you today?
+
+> who made you
+ I was made by EgeOnderX.
+
+> what is your name
+ My name is CortexLite.
+
+> minecraft is intersing
+ We can be pration and to learn more about different age, but it's a great idea.
+
+> write me a story
+ Hello! How can I help you today?
+
+```
 
 ---
 
-## Developer Note
+## Dataset & Tokenization
 
-This repository includes a pre-trained `CortexLite.brain` file containing approximately 0.9 million (900,000) parameters, trained on Computer Science, hardware specifications, programming languages, and general technology topics.
+`cortex.py` automatically downloads and formats conversational training data if `data_en/chat/clean_chat.txt` is not already present:
 
-The initial target of 2.2 million parameters was not reached solely because there was not enough time to complete the training process. Executing full backpropagation and matrix updates entirely from scratch in NumPy on a CPU without hardware acceleration requires considerable compute time per batch. As a result, training was concluded at the 0.9 million parameter milestone.
+* **Source Dataset:** `HuggingFaceTB/everyday-conversations-llama3.1-2k` (`train_sft` Parquet file)
+* **Formatting:**
 
-Users can continue training the model and expanding the parameter count on custom data at any time using the `/eat` command.
+```text
+User: <prompt>
+CortexLite: <response>
+
+```
+
+* **Identity Seeds:** Prepends repeated identity examples (`hello`, `who made you`, `what is your name`) to anchor assistant identity.
+* **Filtering:** Strips system messages and keeps turn pairs under `240` characters (user) and `320` characters (assistant).
 
 ---
 
-## License
+## Installation
 
-This project is released under the **Apache License 2.0**. You are free to use, modify, and distribute this software provided that original copyright notices and detailed modification descriptions are retained.
+```bash
+pip install torch tokenizers pyarrow
+
+```
+
+*(CUDA-enabled PyTorch is recommended for training 32M+ models.)*
+
+---
+
+## Usage
+
+### 1. Training a Model
+
+```bash
+python3 cortex.py train <version> [options]
+
+```
+
+**Arguments:**
+
+* `version`: One of `4m`, `8m`, `16m`, `32m`, `64m`, `96m`, `128m`
+* `--steps`: Number of training steps (default: `3000`)
+* `--batch`: Batch size (default: `16`)
+* `--context`: Context window size in tokens (default: `256`)
+* `--lr`: Learning rate (default: `6e-4`)
+* `--out`: Optional custom output filename
+* `-chat`: Optional flag placeholder
+
+**Example (training 32M on a 6 GB VRAM GPU):**
+
+```bash
+python3 cortex.py train 32m --steps 3500 --batch 4 --context 256 --out CortexUltra32M_bpe.CU32
+
+```
+
+### 2. Interactive Chat
+
+```bash
+python3 cortex.py chat <checkpoint_file> [--context N]
+
+```
+
+**Example:**
+
+```bash
+python3 cortex.py chat CortexUltra32M_bpe.CU32
+
+```
+
+**Inference Controls:**
+
+* Generates up to `80` tokens per turn.
+* Applies a repetition penalty (`1.2×`) over the last `20` tokens.
+* Uses Top-K sampling (`K=35`) with temperature scaling (`T=0.85`).
+* Automatically stops generation when `\nUser:` is detected.
+* Exit cleanly with `/exit`, `Ctrl+D`, or `Ctrl+C`.
+
+---
+
+## Known Limitations
+
+* **Role-Play Continuation:** Although generation stops on `\nUser:`, models may occasionally emit `CortexLite:` within a single turn if stop boundaries are not cleanly learned.
+* **Factual Grounding & Small Data:** Training from scratch on a small conversational corpus (`everyday-conversations`) limits factual accuracy and causes models to fall back on frequent boilerplate phrases (e.g., *"Hello! How can I help you today?"*).
+* **No `256m` Config Yet:** `256m` is not yet registered in `VERSIONS`.
+* **Legacy Compatibility:** PyTorch `.CL*`/`.CU*` checkpoints are not compatible with the legacy NumPy v1.1 `CortexLite.py` / `CortexLite.brain` engine.
