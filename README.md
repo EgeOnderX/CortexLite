@@ -33,7 +33,7 @@ All variants share a decoder-only Transformer design implemented in `cortex.py`:
 
 ## Pre-trained Checkpoints (Current Artifacts)
 
-Locally trained BPE checkpoints in the workspace:
+Locally trained BPE checkpoints in the workspace (because checkpoint files exceed GitHub's 100 MB file size limit, you can download them from the **Releases** section rather than the repository tree):
 
 - **Lite Tier:** `CortexLite4M_bpe.CL4`, `CortexLite8M_bpe.CL8`, `CortexLite16M_bpe.CL16`
 - **Ultra Tier:** `CortexUltra32M_bpe.CU32`, `CortexUltra64M_bpe.CU64`
